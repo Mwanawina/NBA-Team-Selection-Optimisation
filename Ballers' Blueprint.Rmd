@@ -1,0 +1,946 @@
+---
+title: "Ballers Blueprint"
+author: "Sanana Mwanawina"
+date: "2025-03-17"
+output:
+  pdf_document: default
+---
+
+# Binary Linear Programming ---------------------------------------------
+
+```{r}
+library(Rglpk)
+
+data <- read.csv("C:/Users/sanan/OneDrive/Desktop/UCT/Masters/STA5071Z - Simulation & Optimisation/Project - Optimisation/final_ordered_players.csv")
+
+# Needed later
+salaries <- data$salary
+
+# Performance matrix
+X <- as.matrix(data[, c("fieldGoalsMade", "threePointersMade", "freeThrowsPercentage", 
+                        "reboundsOffensive", "reboundsDefensive", "assists", "steals", "blocks")])
+
+# Different scales, normalise performance
+normalize <- function(x) (x - min(x)) / (max(x) - min(x))
+X_norm <- apply(X, 2, normalize)
+
+# Objective weights (equal)
+# w <- rep(1/8, 8)
+# Weights according to research and game knowledge
+w <- c(
+  0.20,  # fieldGoalsMade
+  0.15,  # threePointersMade
+  0.10,  # freeThrowsPercentage
+  0.10,  # reboundsOffensive
+  0.15,  # reboundsDefensive
+  0.15,  # assists
+  0.08,  # steals
+  0.07   # blocks
+)
+#w <- c(
+ # rep(1/12, 4),  # Offensive: fieldGoalsMade, threePointersMade, freeThrowsPercentage, reboundsOffensive
+  #1/9,           # Defensive: reboundsDefensive
+  #1/3,           # Playmaking: assists
+  #1/9, 1/9       # Defensive: steals, blocks
+#)
+
+# Player scores
+performance <- X_norm %*% w
+
+num_players <- nrow(data)
+obj <- performance
+
+# Team size = 5
+team_constraint <- rep(1, num_players)
+
+# Salary ceiling and floor
+salary_row <- salaries
+max_budget <- 136000000
+min_budget <- 122400000
+
+# Group constraints: at least 1 from each group of 10
+group1 <- c(rep(1, 10), rep(0, num_players - 10))
+group2 <- c(rep(0, 10), rep(1, 10), rep(0, num_players - 20))
+group3 <- c(rep(0, 20), rep(1, 10))
+
+# Exclusionary constraints
+get_index <- function(name) which(data$personName == name)
+
+excl1 <- rep(0, num_players)
+excl1[get_index("Stephen Curry")] <- 1
+excl1[get_index("Luka Doncic")] <- 1
+excl1[get_index("Damian Lillard")] <- 1
+
+excl2 <- rep(0, num_players)
+excl2[get_index("LeBron James")] <- 1
+excl2[get_index("Jayson Tatum")] <- 1
+
+excl3 <- rep(0, num_players)
+excl3[get_index("Joel Embiid")] <- 1
+excl3[get_index("Rudy Gobert")] <- 1
+
+neg1 <- rep(0, num_players)  # Doncic + Harden ≤ 1
+neg1[get_index("Luka Doncic")] <- 1
+neg1[get_index("James Harden")] <- 1
+
+neg2 <- rep(0, num_players)  # Durant + Butler ≤ 1
+neg2[get_index("Kevin Durant")] <- 1
+neg2[get_index("Jimmy Butler")] <- 1
+
+neg3 <- rep(0, num_players)  # Gobert + Wemby ≤ 1
+neg3[get_index("Rudy Gobert")] <- 1
+neg3[get_index("Victor Wembanyama")] <- 1
+
+# Pair constraints
+pair_must_include <- list(
+  c("Stephen Curry", "LeBron James"),
+  c("Nikola Jokic", "Tyrese Haliburton"),
+  c("Luka Doncic", "Anthony Davis"),
+  c("Jayson Tatum", "Jrue Holiday"),
+  c("Shai Gilgeous-Alexander", "Evan Mobley"),
+  c("Giannis Antetokounmpo", "Damian Lillard"),
+  c("Jimmy Butler", "Bam Adebayo"),
+  c("Kawhi Leonard", "Jalen Brunson"),
+  c("Victor Wembanyama", "Tyrese Haliburton"),
+  c("Anthony Edwards", "Domantas Sabonis")
+)
+
+pair_constraints <- list()
+for (pair in pair_must_include) {
+  i <- get_index(pair[1])
+  j <- get_index(pair[2])
+  c1 <- rep(0, num_players)
+  c1[i] <- 1; c1[j] <- -1
+  c2 <- rep(0, num_players)
+  c2[i] <- -1; c2[j] <- 1
+  pair_constraints <- append(pair_constraints, list(c1, c2))
+}
+
+# Combining all constraints
+mat <- rbind(
+  team_constraint,
+  salary_row,
+  salary_row,
+  group1, group2, group3,
+  excl1, excl2, excl3,
+  neg1, neg2, neg3,
+  do.call(rbind, pair_constraints)
+)
+
+dir <- c(
+  "==", "<=", ">=",     # team size and salary
+  rep(">=", 3),         # group constraints
+  rep("<=", 6),         # exclusion constraints
+  rep("<=", length(pair_constraints))  # paired constraints
+)
+
+rhs <- c(
+  5, max_budget, min_budget,
+  1, 1, 1,
+  1, 1, 1,
+  1, 1, 1,
+  rep(0, length(pair_constraints))
+)
+
+# Binary DVs
+types <- rep("B", num_players)
+
+result <- Rglpk_solve_LP(obj = obj, mat = mat, dir = dir, rhs = rhs, types = types, max = TRUE)
+selected <- result$solution[1:num_players]
+
+
+selected_players <- data$personName[selected == 1]
+selected_players
+
+fx <- result$optimum
+fx
+
+cost_fx <- sum(salaries*selected)
+cost_fx
+
+```
+
+# Simulated Annealing ------------------------------------------------------
+
+```{r}
+# Constraint penalty calculator
+constraint_penalty <- function(team_indices) {
+  penalty <- 0
+  
+  # Only 5 players
+  if (length(unique(team_indices)) != 5) penalty <- penalty + 10000
+  
+  # Salary constraint
+  salary <- sum(data$salary[team_indices])
+  if (salary > 136e6 || salary < 122.4e6) penalty <- penalty + 1000 * abs(salary - 129.2e6) / 1e6
+  
+  # Positional Groups
+  g1 <- sum(team_indices %in% 1:10) >= 1
+  g2 <- sum(team_indices %in% 11:20) >= 1
+  g3 <- sum(team_indices %in% 21:30) >= 1
+  if (!(g1 && g2 && g3)) penalty <- penalty + 500
+  
+  # Cannot be on the same team 
+  excl_groups <- list(
+    c("Stephen Curry", "Luka Doncic", "Damian Lillard"),
+    c("LeBron James", "Jayson Tatum"),
+    c("Joel Embiid", "Rudy Gobert")
+  )
+  for (group in excl_groups){
+    if (sum(data$personName[team_indices] %in% group) > 1) penalty <- penalty + 1000
+  }
+  
+  neg_pairs <- list(
+    c("Luka Doncic", "James Harden"),
+    c("Kevin Durant", "Jimmy Butler"),
+    c("Rudy Gobert", "Victor Wembanyama")
+  )
+  for (pair in neg_pairs){
+    if (all(pair %in% data$personName[team_indices])) penalty <- penalty + 1500
+  }
+  
+  # Must-have pairs
+  must_pairs <- list(
+    c("Stephen Curry", "LeBron James"),
+    c("Nikola Jokic", "Tyrese Haliburton"),
+    c("Luka Doncic", "Anthony Davis"),
+    c("Jayson Tatum", "Jrue Holiday"),
+    c("Shai Gilgeous-Alexander", "Evan Mobley"),
+    c("Giannis Antetokounmpo", "Damian Lillard"),
+    c("Jimmy Butler", "Bam Adebayo"),
+    c("Kawhi Leonard", "Jalen Brunson"),
+    c("Victor Wembanyama", "Tyrese Haliburton"),
+    c("Anthony Edwards", "Domantas Sabonis")
+  )
+  for (pair in must_pairs){
+    one_in <- pair[1] %in% data$personName[team_indices]
+    other_in <- pair[2] %in% data$personName[team_indices]
+    if (xor(one_in, other_in)) penalty <- penalty + 2000
+  }
+  
+  return(penalty)
+}
+
+# Objective function with penalty
+evaluate_team <- function(team) {
+  perf <- sum(performance[team])
+  penalty <- constraint_penalty(team)
+  return(perf - penalty)
+}
+
+# Generate an initial solution (any 5)
+generate_initial_team <- function(){
+  sample(1:nrow(data), 5)
+}
+
+# Perturbation function, swap one player
+perturb_team <- function(team){
+  new_team <- team
+  replace_index <- sample(1:5, 1)
+  candidate <- sample(setdiff(1:nrow(data), team), 1)
+  new_team[replace_index] <- candidate
+  return(new_team)
+}
+
+set.seed(123)
+cur_team <- generate_initial_team()
+cur_perf <- evaluate_team(cur_team)
+
+all_perf <- numeric()
+all_teams <- list()
+
+start_temp <- 10000
+cooling <- 0.995
+
+for (i in 1:5000){
+  new_team <- perturb_team(cur_team)
+  new_perf <- evaluate_team(new_team)
+  
+  temp <- start_temp * (cooling ^ i)
+  accept_prob <- exp((new_perf - cur_perf) / temp)
+  
+  if (new_perf > cur_perf || runif(1) < accept_prob){
+    cur_team <- new_team
+    cur_perf <- new_perf
+  }
+  
+  all_perf[i] <- cur_perf
+  all_teams[[i]] <- cur_team
+}
+
+best_i <- which.max(all_perf)
+best_team <- all_teams[[best_i]]
+
+selected_players <- data$personName[best_team]
+selected_players
+
+fx <- evaluate_team(best_team)
+fx
+
+cost_fx <- sum(salaries*best_team)
+cost_fx
+
+```
+
+```{r}
+# ATTEMPT 2
+
+constraint_penalty <- function(team_indices) {
+  penalty <- 0
+  
+  # Only 5 players
+  if (length(unique(team_indices)) != 5) penalty <- penalty + 10000
+  
+  salary <- sum(data$salary[team_indices])
+  if (salary > 136e6 || salary < 122.4e6) penalty <- penalty + 1000 * abs(salary - 129.2e6) / 1e6
+  
+  # Groups
+  g1 <- sum(team_indices %in% 1:10) >= 1
+  g2 <- sum(team_indices %in% 11:20) >= 1
+  g3 <- sum(team_indices %in% 21:30) >= 1
+  if (!(g1 && g2 && g3)) penalty <- penalty + 500
+  
+  excl_groups <- list(
+    c("Stephen Curry", "Luka Doncic", "Damian Lillard"),
+    c("LeBron James", "Jayson Tatum"),
+    c("Joel Embiid", "Rudy Gobert")
+  )
+  for (group in excl_groups){
+    if (sum(data$personName[team_indices] %in% group) > 1) penalty <- penalty + 1000
+  }
+
+  neg_pairs <- list(
+    c("Luka Doncic", "James Harden"),
+    c("Kevin Durant", "Jimmy Butler"),
+    c("Rudy Gobert", "Victor Wembanyama")
+  )
+  for (pair in neg_pairs){
+    if (all(pair %in% data$personName[team_indices])) penalty <- penalty + 1500
+  }
+  
+  # Must-have pairs
+  must_pairs <- list(
+    c("Stephen Curry", "LeBron James"),
+    c("Nikola Jokic", "Tyrese Haliburton"),
+    c("Luka Doncic", "Anthony Davis"),
+    c("Jayson Tatum", "Jrue Holiday"),
+    c("Shai Gilgeous-Alexander", "Evan Mobley"),
+    c("Giannis Antetokounmpo", "Damian Lillard"),
+    c("Jimmy Butler", "Bam Adebayo"),
+    c("Kawhi Leonard", "Jalen Brunson"),
+    c("Victor Wembanyama", "Tyrese Haliburton"),
+    c("Anthony Edwards", "Domantas Sabonis")
+  )
+  for (pair in must_pairs){
+    one_in <- pair[1] %in% data$personName[team_indices]
+    other_in <- pair[2] %in% data$personName[team_indices]
+    if (xor(one_in, other_in)) penalty <- penalty + 2000
+  }
+  
+  return(penalty)
+}
+
+evaluate_team <- function(team) {
+  perf <- sum(performance[team])
+  penalty <- constraint_penalty(team)
+  return(perf - penalty)
+}
+
+generate_initial_team <- function(){
+  sample(1:nrow(data), 5)
+}
+
+perturb_team <- function(team) {
+  action <- sample(c("swap_one", "swap_two", "greedy_replace"), 1, prob = c(0.6, 0.2, 0.2))
+  new_team <- team
+  
+  if (action == "swap_one") {
+    # Simple one-player replacement
+    replace_index <- sample(1:5, 1)
+    candidate <- sample(setdiff(1:nrow(data), team), 1)
+    new_team[replace_index] <- candidate
+  }
+  
+  else if (action == "swap_two") {
+    # Replace two players
+    replace_indices <- sample(1:5, 2)
+    candidates <- sample(setdiff(1:nrow(data), team), 2)
+    new_team[replace_indices] <- candidates
+  }
+  
+  else if (action == "greedy_replace") {
+    # Replace the lowest performing player with a high-performing one
+    team_perfs <- performance[team]
+    worst_index <- which.min(team_perfs)
+    non_team <- setdiff(1:nrow(data), team)
+    top_pool <- non_team[order(performance[non_team], decreasing = TRUE)][1:10]
+    candidate <- sample(top_pool, 1)
+    new_team[worst_index] <- candidate
+  }
+  
+  return(new_team)
+}
+
+set.seed(123)
+cur_team <- generate_initial_team()
+cur_perf <- evaluate_team(cur_team)
+
+all_perf <- numeric()
+all_teams <- list()
+
+start_temp <- 10000
+cooling <- 0.995
+
+for (i in 1:5000){
+  new_team <- perturb_team(cur_team)
+  new_perf <- evaluate_team(new_team)
+  
+  temp <- start_temp * (cooling ^ i)
+  accept_prob <- exp((new_perf - cur_perf) / temp)
+  
+  if (new_perf > cur_perf || runif(1) < accept_prob){
+    cur_team <- new_team
+    cur_perf <- new_perf
+  }
+  
+  all_perf[i] <- cur_perf
+  all_teams[[i]] <- cur_team
+}
+
+best_i <- which.max(all_perf)
+best_team <- all_teams[[best_i]]
+
+selected_players <- data$personName[best_team]
+selected_players
+
+fx <- evaluate_team(best_team)
+fx
+
+cost_fx <- sum(salaries*best_team)
+cost_fx
+
+```
+
+# Genetic Algorithm ---------------------------------------------------------
+
+```{r}
+# Constraint functions are the same as the SA
+
+is_valid_team <- function(team_indices){
+  if (length(unique(team_indices)) != 5) return(FALSE)
+  
+  salary <- sum(data$salary[team_indices])
+  if (salary > 136e6 || salary < 122.4e6) return(FALSE)
+  
+  g1 <- sum(team_indices %in% 1:10) >= 1
+  g2 <- sum(team_indices %in% 11:20) >= 1
+  g3 <- sum(team_indices %in% 21:30) >= 1
+  if (!(g1 && g2 && g3)) return(FALSE)
+  
+  excl_groups <- list(
+    c("Stephen Curry", "Luka Doncic", "Damian Lillard"),
+    c("LeBron James", "Jayson Tatum"),
+    c("Joel Embiid", "Rudy Gobert")
+  )
+  for (group in excl_groups){
+    if (sum(data$personName[team_indices] %in% group) > 1) return(FALSE)
+  }
+  
+  neg_pairs <- list(
+    c("Luka Doncic", "James Harden"),
+    c("Kevin Durant", "Jimmy Butler"),
+    c("Rudy Gobert", "Victor Wembanyama")
+  )
+  for (pair in neg_pairs){
+    if (all(pair %in% data$personName[team_indices])) return(FALSE)
+  }
+  
+  must_pairs <- list(
+    c("Stephen Curry", "LeBron James"),
+    c("Nikola Jokic", "Tyrese Haliburton"),
+    c("Luka Doncic", "Anthony Davis"),
+    c("Jayson Tatum", "Jrue Holiday"),
+    c("Shai Gilgeous-Alexander", "Evan Mobley"),
+    c("Giannis Antetokounmpo", "Damian Lillard"),
+    c("Jimmy Butler", "Bam Adebayo"),
+    c("Kawhi Leonard", "Jalen Brunson"),
+    c("Victor Wembanyama", "Tyrese Haliburton"),
+    c("Anthony Edwards", "Domantas Sabonis")
+  )
+  for (pair in must_pairs){
+    one_in <- pair[1] %in% data$personName[team_indices]
+    other_in <- pair[2] %in% data$personName[team_indices]
+    if (xor(one_in, other_in)) return(FALSE)
+  }
+  
+  return(TRUE)
+}
+
+evaluate_team <- function(team){
+  sum(performance[team])
+}
+
+# Initialise popul
+init_population <- function(popsize) {
+  population <- matrix(0, nrow = popsize, ncol = 5)
+  count <- 1
+  while (count <= popsize) {
+    team <- sample(1:nrow(data), 5)
+    if (is_valid_team(team)) {
+      population[count, ] <- team
+      count <- count + 1
+    }
+  }
+  return(population)
+}
+
+# Evaluate fitness
+eval_pop <- function(pop) {
+  fitness <- numeric(nrow(pop))
+  for (i in 1:nrow(pop)) {
+    fitness[i] <- evaluate_team(pop[i, ])
+  }
+  return(fitness)
+}
+
+# Tournament selection
+tournament_selection <- function(pop, fitness, k = 3) {
+  indices <- sample(1:nrow(pop), k, replace = TRUE)
+  best <- indices[which.max(fitness[indices])]
+  return(pop[best, ])
+}
+
+# Order crossover 
+order_crossover <- function(p1, p2) {
+  size <- length(p1)
+  point <- sample(2:(size-1), 1)
+  child <- rep(NA, size)
+  child[1:point] <- p1[1:point]
+  pos <- point + 1
+  for (i in 1:size) {
+    if (!(p2[i] %in% child)) {
+      if (pos <= size) {
+        child[pos] <- p2[i]
+        pos <- pos + 1
+      }
+    }
+  }
+  if (length(unique(child)) == 5 && is_valid_team(child)) {
+    return(child)
+  } else {
+    return(p1)
+  }
+}
+
+# Mutation, swap 2 players
+swap_mutation <- function(team) {
+  idx <- sample(1:5, 2)
+  tmp <- team[idx[1]]
+  team[idx[1]] <- team[idx[2]]
+  team[idx[2]] <- tmp
+  return(team)
+}
+
+genetic_algo <- function(popsize = 100, generations = 500, mutation_rate = 0.1) {
+  pop <- init_population(popsize)
+  fitness <- eval_pop(pop)
+  
+  best_score <- -Inf
+  best_team <- NULL
+  
+  for (gen in 1:generations) {
+    new_pop <- matrix(0, nrow = popsize, ncol = 5)
+    
+    for (i in seq(1, popsize, by = 2)) {
+      parent1 <- tournament_selection(pop, fitness)
+      parent2 <- tournament_selection(pop, fitness)
+      
+      child1 <- order_crossover(parent1, parent2)
+      child2 <- order_crossover(parent2, parent1)
+      
+      if (runif(1) < mutation_rate) child1 <- swap_mutation(child1)
+      if (runif(1) < mutation_rate) child2 <- swap_mutation(child2)
+      
+      if (!is_valid_team(child1)) child1 <- parent1
+      if (!is_valid_team(child2)) child2 <- parent2
+      
+      new_pop[i, ] <- child1
+      if (i + 1 <= popsize) new_pop[i + 1, ] <- child2
+    }
+    
+    new_fitness <- eval_pop(new_pop)
+    best_gen_idx <- which.max(new_fitness)
+    
+    if (new_fitness[best_gen_idx] > best_score) {
+      best_score <- new_fitness[best_gen_idx]
+      best_team <- new_pop[best_gen_idx, ]
+    }
+    
+    pop <- new_pop
+    fitness <- new_fitness
+  }
+  
+  return(list(team = best_team, score = best_score))
+}
+
+set.seed(42)
+result <- genetic_algo()
+
+selected_players <- data$personName[best_team]
+
+fx <- result$score
+
+```
+
+# Multi-Objective Linear Programming ---------------------------------------
+
+```{r}
+# OVERCONSTRAINED
+
+salaries <- data$salary
+
+# Binary DVs + 1 deviation variable
+num_players <- nrow(data)
+total_vars <- num_players + 1
+
+# Chebyshev weights
+alpha <- 0.5
+beta <- 0.5
+
+# Ideal performance and cost
+ideal_perf <- sum(sort(performance, decreasing = TRUE)[1:5])
+ideal_cost <- sum(sort(salaries)[1:5])
+
+# Objective min t
+obj <- rep(0, total_vars)
+obj[total_vars] <- 1
+
+# Team size constraint
+team_constraint <- c(rep(1, num_players), 0)
+
+# Group constraints
+group1 <- c(c(rep(1, 10), rep(0, num_players - 10)), 0)
+group2 <- c(c(rep(0, 10), rep(1, 10), rep(0, num_players - 20)), 0)
+group3 <- c(c(rep(0, 20), rep(1, 10)), 0)
+
+# Exclusion constraints
+get_index <- function(name) which(data$personName == name)
+make_excl <- function(names) {
+  excl <- rep(0, num_players)
+  excl[get_index(names)] <- 1
+  return(c(excl, 0))
+}
+excl1 <- make_excl(c("Stephen Curry", "Luka Doncic", "Damian Lillard"))
+excl2 <- make_excl(c("LeBron James", "Jayson Tatum"))
+excl3 <- make_excl(c("Joel Embiid", "Rudy Gobert"))
+
+neg1 <- make_excl(c("Luka Doncic", "James Harden"))
+neg2 <- make_excl(c("Kevin Durant", "Jimmy Butler"))
+neg3 <- make_excl(c("Rudy Gobert", "Victor Wembanyama"))
+
+# Paired inclusion constraints
+pair_must_include <- list(
+  c("Stephen Curry", "LeBron James"),
+  c("Nikola Jokic", "Tyrese Haliburton"),
+  c("Luka Doncic", "Anthony Davis"),
+  c("Jayson Tatum", "Jrue Holiday"),
+  c("Shai Gilgeous-Alexander", "Evan Mobley"),
+  c("Giannis Antetokounmpo", "Damian Lillard"),
+  c("Jimmy Butler", "Bam Adebayo"),
+  c("Kawhi Leonard", "Jalen Brunson"),
+  c("Victor Wembanyama", "Tyrese Haliburton"),
+  c("Anthony Edwards", "Domantas Sabonis")
+)
+pair_constraints <- list()
+for (pair in pair_must_include) {
+  i <- get_index(pair[1])
+  j <- get_index(pair[2])
+  c1 <- rep(0, total_vars); c1[i] <- 1; c1[j] <- -1
+  c2 <- rep(0, total_vars); c2[i] <- -1; c2[j] <- 1
+  pair_constraints <- append(pair_constraints, list(c1, c2))
+}
+
+# Fixed Chebyshev constraints
+perf_row <- c(-performance, alpha)
+cost_row <- c(salaries, beta)
+
+cheby_rhs <- c(-ideal_perf, ideal_cost)
+
+# Combine all constraints
+mat <- rbind(
+  team_constraint,
+  group1, group2, group3,
+  excl1, excl2, excl3,
+  neg1, neg2, neg3,
+  do.call(rbind, pair_constraints),
+  perf_row,
+  cost_row
+)
+
+dir <- c(
+  "==",
+  rep(">=", 3),
+  rep("<=", 6),
+  rep("==", length(pair_constraints)),
+  ">=", "<="
+)
+
+rhs <- c(
+  5,
+  1, 1, 1,
+  1, 1, 1,
+  1, 1, 1,
+  rep(0, length(pair_constraints)),
+  cheby_rhs
+)
+
+# Types binary for players, continuous for t
+types <- c(rep("B", num_players), "C")
+
+result <- Rglpk_solve_LP(obj = obj, mat = mat, dir = dir, rhs = rhs, types = types, max = FALSE)
+
+selected <- result$solution[1:num_players]
+
+```
+
+
+```{r}
+# RELAXED CONSTRAINS
+
+# Binary decision variables + 1 deviation variable
+num_players <- nrow(data)
+total_vars <- num_players + 1
+
+# Chebyshev weights
+alpha <- 0.5
+beta <- 0.5
+
+# Ideal performance and cost
+ideal_perf <- sum(sort(performance, decreasing = TRUE)[1:5])
+ideal_cost <- sum(sort(salaries)[1:5])
+
+# Objective, min t
+obj <- rep(0, total_vars)
+obj[total_vars] <- 1
+
+# Team size constraint
+team_constraint <- c(rep(1, num_players), 0)
+
+# Group constraints
+group1 <- c(c(rep(1, 10), rep(0, num_players - 10)), 0)
+group2 <- c(c(rep(0, 10), rep(1, 10), rep(0, num_players - 20)), 0)
+group3 <- c(c(rep(0, 20), rep(1, 10)), 0)
+
+# Exclusion constraints
+get_index <- function(name) which(data$personName == name)
+make_excl <- function(names) {
+  excl <- rep(0, num_players)
+  excl[get_index(names)] <- 1
+  return(c(excl, 0))
+}
+excl1 <- make_excl(c("Stephen Curry", "Luka Doncic", "Damian Lillard"))
+excl2 <- make_excl(c("LeBron James", "Jayson Tatum"))
+excl3 <- make_excl(c("Joel Embiid", "Rudy Gobert"))
+
+neg1 <- make_excl(c("Luka Doncic", "James Harden"))
+neg2 <- make_excl(c("Kevin Durant", "Jimmy Butler"))
+neg3 <- make_excl(c("Rudy Gobert", "Victor Wembanyama"))
+
+perf_row <- c(-performance, alpha)
+cost_row <- c(salaries, beta)
+cheby_rhs <- c(-ideal_perf, ideal_cost)
+
+# Combine all constraints
+mat <- rbind(
+  team_constraint,
+  group1, group2, group3,
+  excl1, excl2, excl3,
+  neg1, neg2, neg3,
+  perf_row,
+  cost_row
+)
+
+dir <- c(
+  "==",
+  rep(">=", 3),
+  rep("<=", 6),
+  ">=", "<="
+)
+
+rhs <- c(
+  5,
+  1, 1, 1,
+  1, 1, 1,
+  1, 1, 1,
+  cheby_rhs
+)
+
+# Types, binary for players, continuous for t
+types <- c(rep("B", num_players), "C")
+
+result <- Rglpk_solve_LP(obj = obj, mat = mat, dir = dir, rhs = rhs, types = types, max = FALSE)
+
+MOLP_selection <- as.matrix(result$solution[1:30])
+fx <- sum(performance*MOLP_selection)
+fx
+
+cost_fx <- sum(salaries*MOLP_selection)
+cost_fx
+
+```
+
+# Archimedean Approach ------------------------------------------------------
+
+```{r}
+# SIMPLIFIED
+num_players <- nrow(data)
+
+# Ideal targets
+ideal_perf <- 0.95 * sum(sort(performance, decreasing = TRUE)[1:5])
+ideal_cost <- 1.05 * sum(sort(salaries)[1:5])
+
+# Archimedean coefficients
+M1 <- 1000  # penalise performance shortfall more
+M2 <- 1     # penalise cost increase less
+
+# Obj vector [binary DVs, under_perf, over_cost]
+total_vars <- num_players + 2
+obj <- rep(0, total_vars)
+obj[total_vars - 1] <- M1  
+obj[total_vars]     <- M2  
+
+types <- c(rep("B", num_players), "C", "C")
+
+# Team size = 5
+team_constraint <- c(rep(1, num_players), 0, 0)
+
+# Group constraints 
+group1 <- c(c(rep(1, 10), rep(0, num_players - 10)), 0, 0)
+group2 <- c(c(rep(0, 10), rep(1, 10), rep(0, num_players - 20)), 0, 0)
+group3 <- c(c(rep(0, 20), rep(1, 10)), 0, 0)
+
+# Performance constraint
+perf_goal <- c(-performance, 1, 0)
+
+# Cost constraint
+cost_goal <- c(salaries, 0, -1)
+
+mat <- rbind(
+  team_constraint,
+  group1, group2, group3,
+  perf_goal,
+  cost_goal
+)
+
+dir <- c(
+  "==",        
+  rep(">=", 3),
+  ">=",        
+  "<="         
+)
+
+rhs <- c(
+  5,           # team size
+  1, 1, 1,     # group constraints
+  -ideal_perf, # performance goal
+  ideal_cost   # cost cap
+)
+
+result <- Rglpk_solve_LP(obj, mat, dir, rhs, types, max = FALSE)
+
+selected <- result$solution[1:num_players]
+
+MOLP_selection <- as.matrix(result$solution[1:30])
+fx <- sum(performance*MOLP_selection)
+fx
+
+cost_fx <- sum(salaries*MOLP_selection)
+cost_fx
+
+```
+
+```{r}
+# OVERCONSTRAINED
+num_players <- nrow(data)
+
+ideal_perf <- sum(sort(performance, decreasing = TRUE)[1:5])
+ideal_cost <- sum(sort(salaries)[1:5])
+
+M1 <- 1000  
+M2 <- 1     
+
+total_vars <- num_players + 2
+obj <- rep(0, total_vars)
+obj[total_vars - 1] <- M1
+obj[total_vars] <- M2
+
+team_constraint <- c(rep(1, num_players), 0, 0)
+
+# Group constraints
+group1 <- c(c(rep(1, 10), rep(0, num_players - 10)), 0, 0)
+group2 <- c(c(rep(0, 10), rep(1, 10), rep(0, num_players - 20)), 0, 0)
+group3 <- c(c(rep(0, 20), rep(1, 10)), 0, 0)
+
+# Exclusion constraints
+get_index <- function(name) which(data$personName == name)
+make_excl <- function(names) {
+  excl <- rep(0, num_players)
+  excl[get_index(names)] <- 1
+  return(c(excl, 0, 0))
+}
+excl1 <- make_excl(c("Stephen Curry", "Luka Doncic", "Damian Lillard"))
+excl2 <- make_excl(c("LeBron James", "Jayson Tatum"))
+excl3 <- make_excl(c("Joel Embiid", "Rudy Gobert"))
+
+neg1 <- make_excl(c("Luka Doncic", "James Harden"))
+neg2 <- make_excl(c("Kevin Durant", "Jimmy Butler"))
+neg3 <- make_excl(c("Rudy Gobert", "Victor Wembanyama"))
+
+make_incl <- function(A, B) {
+  incl <- rep(0, num_players)
+  incl[get_index(A)] <- 1
+  incl[get_index(B)] <- -1
+  return(c(incl, 0, 0))
+}
+incl1 <- make_incl("Jayson Tatum", "Stephen Curry")
+incl2 <- make_incl("Jimmy Butler", "LeBron James")
+incl3 <- make_incl("Victor Wembanyama", "Joel Embiid")
+
+perf_goal <- c(-performance, 1, 0)
+cost_goal  <- c(salaries, 0, -1)
+
+mat <- rbind(
+  team_constraint,
+  group1, group2, group3,
+  excl1, excl2, excl3,
+  neg1, neg2, neg3,
+  incl1, incl2, incl3,
+  perf_goal,
+  cost_goal
+)
+
+dir <- c(
+  "==",       # team size
+  rep(">=", 3),  # group constraints
+  rep("<=", 6),  # exclusion + neg pairs
+  rep("<=", 3),  # inclusion constraints
+  ">=",       # performance
+  "<="        # cost
+)
+
+rhs <- c(
+  5,
+  1, 1, 1,
+  1, 1, 1,
+  1, 1, 1,
+  0, 0, 0,
+  -ideal_perf,
+  ideal_cost
+)
+
+types <- c(rep("B", num_players), "C", "C")
+
+result <- Rglpk_solve_LP(obj, mat, dir, rhs, types, max = FALSE)
+
+selected <- result$solution[1:num_players]
+```
